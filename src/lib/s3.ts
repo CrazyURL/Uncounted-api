@@ -232,6 +232,30 @@ export async function getSignedUrl(
   )
 }
 
+/** 업로드용 presigned PUT URL — 클라이언트가 S3 에 직접 PUT(대용량도 api 서버 메모리 우회). */
+export async function getSignedUploadUrl(
+  bucket: string,
+  key: string,
+  contentType: string,
+  expiresIn: number,
+): Promise<string> {
+  return awsGetSignedUrl(
+    s3Client,
+    new PutObjectCommand({ Bucket: bucket, Key: key, ContentType: contentType }),
+    { expiresIn },
+  )
+}
+
+/** S3 객체 크기(bytes). 없으면 null. */
+export async function getObjectSize(bucket: string, key: string): Promise<number | null> {
+  try {
+    const r = await s3Client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+    return typeof r.ContentLength === 'number' ? r.ContentLength : null
+  } catch {
+    return null
+  }
+}
+
 /** 로컬 파일을 스트리밍으로 업로드 (전체 Buffer 적재 없음) */
 export async function uploadFile(
   bucket: string,
