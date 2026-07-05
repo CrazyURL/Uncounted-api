@@ -13,6 +13,8 @@ import {
   deleteObjects,
   listObjects,
   getSignedUrl,
+  getSignedUploadUrl,
+  getObjectSize,
   S3_AUDIO_BUCKET,
   S3_META_BUCKET,
 } from '../lib/s3.js'
@@ -525,6 +527,115 @@ storage.post('/raw-audio', async (c) => {
   } catch (err: any) {
     return c.json({ error: err.message }, 500)
   }
+})
+
+// ── 대용량 raw-audio: presigned S3 직접 업로드 (api 서버 메모리 우회, OOM 방지) ──────────
+// 기존 POST /raw-audio 는 파일을 서버 메모리에 통째로 로드(formData + arrayBuffer)해 대용량
+// 통화에서 Render 인스턴스 OOM-kill → 502(2026-07-05 실측). presign 으로 클라가 S3 에 직접
+// PUT(스트리밍) → confirm 으로 서버가 존재 검증 후 raw_audio_url 기록 + 워커 트리거. 서버는
+// 파일 바이트를 절대 만지지 않아 크기 무관.
+const RAW_ALLOWED_EXTS = ['m4a', 'wav', 'mp3', 'ogg', 'flac', 'webm', 'mp4']
+const RAW_MAX_SIZE = 500 * 1024 * 1024
+function rawContentType(ext: string): string {
+  return ext === 'm4a' || ext === 'mp4'
+    ? 'audio/mp4'
+    : ext === 'wav'
+      ? 'audio/wav'
+      : ext === 'mp3'
+        ? 'audio/mpeg'
+        : 'application/octet-stream'
+}
+
+/**
+ * POST /storage/raw-audio/presign
+ * 대용량 원음 업로드용 presigned PUT URL 발급. 클라이언트는 이 URL 로 파일을 S3 에 직접 PUT.
+ * Body: { sessionId, ext, size? }
+ */
+storage.post('/raw-audio/presign', async (c) => {
+  const userId = c.get('userId') as string
+  const { sessionId, ext, size } = getBody<{ sessionId: string; ext: string; size?: number }>(c)
+  if (!sessionId || !ext) return c.json({ error: 'Missing sessionId or ext' }, 400)
+
+  const normalizedExt = ext.toLowerCase().replace(/^\./, '')
+  if (!RAW_ALLOWED_EXTS.includes(normalizedExt)) {
+    return c.json({ error: `Unsupported ext: ${normalizedExt}` }, 400)
+  }
+  if (typeof size === 'number' && size > RAW_MAX_SIZE) {
+    return c.json({ error: 'Raw audio file too large: max 500MB' }, 413)
+  }
+
+  const { data: session } = await supabaseAdmin
+    .from('sessions')
+    .select('id, raw_audio_url')
+    .eq('id', sessionId)
+    .eq('user_id', userId)
+    .single()
+  if (!session) return c.json({ error: 'Session not found or access denied' }, 403)
+  if (session.raw_audio_url) {
+    return c.json({ error: 'Raw audio already uploaded', existing: session.raw_audio_url }, 409)
+  }
+
+  const storagePath = `raw-audio/${userId}/${sessionId}.${normalizedExt}`
+  // 부분 업로드 잔재 제거 후 새 presign
+  if (await objectExists(S3_AUDIO_BUCKET, storagePath)) {
+    await deleteObjects(S3_AUDIO_BUCKET, [storagePath])
+  }
+  const contentType = rawContentType(normalizedExt)
+  const uploadUrl = await getSignedUploadUrl(S3_AUDIO_BUCKET, storagePath, contentType, 900)
+  return c.json({ uploadUrl, storagePath, contentType })
+})
+
+/**
+ * POST /storage/raw-audio/confirm
+ * presign→PUT 완료 후 호출. S3 객체 존재 검증 → raw_audio_url 기록 + GPU 워커 트리거.
+ * Body: { sessionId, ext }
+ */
+storage.post('/raw-audio/confirm', async (c) => {
+  const userId = c.get('userId') as string
+  const { sessionId, ext } = getBody<{ sessionId: string; ext: string }>(c)
+  if (!sessionId || !ext) return c.json({ error: 'Missing sessionId or ext' }, 400)
+
+  const normalizedExt = ext.toLowerCase().replace(/^\./, '')
+  const storagePath = `raw-audio/${userId}/${sessionId}.${normalizedExt}`
+
+  const { data: session } = await supabaseAdmin
+    .from('sessions')
+    .select('id, raw_audio_url')
+    .eq('id', sessionId)
+    .eq('user_id', userId)
+    .single()
+  if (!session) return c.json({ error: 'Session not found or access denied' }, 403)
+  if (session.raw_audio_url) return c.json({ storagePath: session.raw_audio_url, alreadyDone: true })
+
+  // S3 에 실제 PUT 됐는지 검증(크기 포함) — 서버는 바이트를 안 만지고 메타만 확인
+  const objSize = await getObjectSize(S3_AUDIO_BUCKET, storagePath)
+  if (objSize == null) {
+    return c.json({ error: 'Upload not found in storage — PUT to uploadUrl first' }, 400)
+  }
+  if (objSize === 0) {
+    await deleteObjects(S3_AUDIO_BUCKET, [storagePath])
+    return c.json({ error: 'Empty upload' }, 400)
+  }
+
+  const { error: dbError } = await supabaseAdmin
+    .from('sessions')
+    .update({
+      raw_audio_url: storagePath,
+      raw_audio_size: objSize,
+      raw_audio_uploaded_at: new Date().toISOString(),
+    })
+    .eq('id', sessionId)
+    .eq('user_id', userId)
+  if (dbError) {
+    try { await deleteObjects(S3_AUDIO_BUCKET, [storagePath]) } catch { /* lifecycle 청소 */ }
+    return c.json({ error: dbError.message }, 500)
+  }
+
+  void import('../services/gpu-worker.js')
+    .then((m) => m.triggerWorker(`raw-audio confirmed sessionId=${sessionId}`))
+    .catch(() => {/* polling fallback */})
+
+  return c.json({ storagePath, sizeBytes: objSize })
 })
 
 /**
