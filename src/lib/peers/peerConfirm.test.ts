@@ -145,4 +145,24 @@ describe('buildPeerSelfReportUpdate (상대 자가신고 → peers, peer_stated)
     expect(buildPeerSelfReportUpdate({ gender: null }, NOW2)).toBeNull()
     expect(buildPeerSelfReportUpdate({ gender: '응답안함' }, NOW2)).toBeNull() // 응답안함 미인정 → skip → null
   })
+  it('관계 자가신고 → peer_stated·override_locked·rel_confidence 1.0, verbatim 저장(flip 없음)', () => {
+    const u = buildPeerSelfReportUpdate({ relationship: '부모', gender: '남성', age_band: '60대이상' }, NOW2)!
+    expect(u.relationship).toBe('부모') // "저는 요청자의 부모입니다" → owner 기준 그대로
+    expect(u.rel_source).toBe('peer_stated')
+    expect(u.rel_confidence).toBe(1.0)
+    expect(u.override_locked).toBe(true)
+    expect(u.attr_state).toBe('peer_stated_unverified') // GPU 호칭·화계 교차검증 전 초기상태
+  })
+  it('관계만 자가신고 → 유효(peers write, 성별 없어도)', () => {
+    const u = buildPeerSelfReportUpdate({ relationship: '친구' }, NOW2)!
+    expect(u.relationship).toBe('친구')
+    expect(u.rel_source).toBe('peer_stated')
+    expect('gender' in u).toBe(false)
+  })
+  it('무효 관계(11종 아님)는 skip — 동의 실패 안 시킴', () => {
+    const u = buildPeerSelfReportUpdate({ relationship: '여동생', gender: '여성' }, NOW2)!
+    expect('relationship' in u).toBe(false) // '여동생' 11종 아님 → skip
+    expect('rel_source' in u).toBe(false)
+    expect(u.gender).toBe('여성')
+  })
 })
