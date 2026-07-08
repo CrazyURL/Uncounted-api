@@ -134,6 +134,7 @@ export const LANGUAGE_VALUES = new Set([
 ])
 
 export interface PeerSelfReportInput {
+  relationship?: string | null // 상대(peer) 기준 "저는 요청자(owner)의 ___입니다" → owner 기준 저장(11종, flip 불필요)
   gender?: string | null // 앱 정본 한국어 남성/여성/논바이너리 (구 영문도 normalizeGenderKo 로 수용)
   age_band?: string | null // 앱 AgeBand 10대|20대|30대|40대|50대|60대이상
   region_group?: string | null
@@ -154,6 +155,14 @@ export function buildPeerSelfReportUpdate(
   nowIso: string,
 ): Record<string, unknown> | null {
   const fields: Record<string, unknown> = {}
+  // ★관계 = 상대 자가신고. peer.html 이 "저는 요청자(owner)의 ___입니다" 로 물어 owner 기준
+  //   값(11종)을 그대로 받으므로 flip 없이 peers.relationship 에 verbatim 저장. peer_stated=권위.
+  //   교차검증(호칭·화계 대조 → verified/flagged)은 GPU 스코어러가 attr_state 로 별도 갱신(값 불변).
+  if (body.relationship != null && RELATIONSHIP_VALUES.has(body.relationship)) {
+    fields.relationship = body.relationship
+    fields.rel_source = 'peer_stated'
+    fields.rel_confidence = 1.0
+  }
   const genderKo = normalizeGenderKo(body.gender)
   if (genderKo) fields.gender = genderKo
   if (body.age_band != null && AGE_RANGE_VALUES.has(body.age_band)) fields.voice_age_range = body.age_band
