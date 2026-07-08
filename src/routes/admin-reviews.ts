@@ -9,7 +9,7 @@
 //   GET  /api/admin/sessions/:sessionId   — 단일 세션 상세 (검수용)
 
 import { Hono } from 'hono'
-import { supabaseAdmin } from '../lib/supabase.js'
+import { supabaseAdmin, fetchAllPaginated } from '../lib/supabase.js'
 import { authMiddleware, adminMiddleware, getBody } from '../lib/middleware.js'
 import { formatDisplayTitle } from '../lib/displayTitle.js'
 import { checkSessionAutoApproval } from '../lib/piiRisk.js'
@@ -109,13 +109,22 @@ adminReviews.get('/reviews', async (c) => {
   // auto_confirmed / auto_rejected 는 관리자 검수 대상이 아니므로 필터에 포함하지 않는다.
   let piiSessionIds: string[] | null = null
   if (piiFlag) {
-    const { data: piiRows } = await supabaseAdmin
-      .from('pii_candidates')
-      .select('session_id')
-      .eq('confidence_tier', 'needs_human_decision')
-      .eq('status', 'pending')
-      .limit(20000)
-    piiSessionIds = distinctSessionIds(piiRows as Array<{ session_id: string }> | null)
+    // db-max-rows(1000) 캡 우회 — PII 후보 보유 세션이 1000 초과면 필터 목록이 잘려 일부
+    //   PII 세션이 누락된다. fetchAllPaginated(PK id 정렬)로 전량 수집. 실패 시 log+빈배열.
+    let piiRows: Array<{ session_id: string }> = []
+    try {
+      piiRows = await fetchAllPaginated<{ session_id: string }>(() =>
+        supabaseAdmin
+          .from('pii_candidates')
+          .select('session_id')
+          .eq('confidence_tier', 'needs_human_decision')
+          .eq('status', 'pending')
+          .order('id', { ascending: true }),
+      )
+    } catch (e) {
+      console.error('[admin-reviews] piiFlag filter query error:', e)
+    }
+    piiSessionIds = distinctSessionIds(piiRows)
     if (piiSessionIds.length === 0) {
       return c.json({
         data: {
@@ -129,12 +138,21 @@ adminReviews.get('/reviews', async (c) => {
   // quality_grade_min=C 필터: quality_grade='C' 발화가 존재하는 세션 ID 선조회
   let qualitySessionIds: string[] | null = null
   if (qualityGradeMin === 'C') {
-    const { data: qualRows } = await supabaseAdmin
-      .from('utterances')
-      .select('session_id')
-      .or('quality_grade.eq.C,and(quality_grade.is.null,quality_score.lt.50)')
-      .limit(5000)
-    qualitySessionIds = [...new Set((qualRows ?? []).map((r) => (r as Record<string, unknown>).session_id as string))]
+    // db-max-rows(1000) 캡 우회 — grade=C 발화가 1000 초과면 필터 세션 목록이 잘린다.
+    //   fetchAllPaginated(PK id 정렬)로 전량 수집. 실패 시 log+빈배열.
+    let qualRows: Array<Record<string, unknown>> = []
+    try {
+      qualRows = await fetchAllPaginated<Record<string, unknown>>(() =>
+        supabaseAdmin
+          .from('utterances')
+          .select('session_id')
+          .or('quality_grade.eq.C,and(quality_grade.is.null,quality_score.lt.50)')
+          .order('id', { ascending: true }),
+      )
+    } catch (e) {
+      console.error('[admin-reviews] qualityGradeMin filter query error:', e)
+    }
+    qualitySessionIds = [...new Set(qualRows.map((r) => r.session_id as string))]
     if (qualitySessionIds.length === 0) {
       return c.json({
         data: {
@@ -326,24 +344,43 @@ adminReviews.get('/reviews', async (c) => {
 
   if (sessionIds.length > 0) {
     // PII-1A: 표시 중인 세션들의 needs_human_decision + pending 후보 수 집계 → pii_flag/pii_count.
-    const { data: piiCandRows } = await supabaseAdmin
-      .from('pii_candidates')
-      .select('session_id')
-      .eq('confidence_tier', 'needs_human_decision')
-      .eq('status', 'pending')
-      .in('session_id', sessionIds)
-      .limit(20000)
-    piiNeedsReviewBySession = countCandidatesBySession(
-      piiCandRows as Array<{ session_id: string }> | null,
-    )
+    // ⚠️ Supabase db-max-rows(1000) 캡: `.in('session_id', 페이지 세션들)` 대량 조회는 .limit 를
+    //   크게 줘도 서버가 1000행에서 자른다. 페이지의 발화 합이 1000 을 넘으면 뒤쪽 세션이 0행으로
+    //   잡혀 품질/화자/PII 가 "미집계"로 오표시된다(2026-07-07 GPU 진단: 종일 50세션 8000발화 →
+    //   6세션만 집계, 44세션 미집계). fetchAllPaginated(PK id 정렬)로 전량 수집해 해소.
+    //   실패 시 log + 빈배열(페이지 무중단, 기존 resilient 동작 보존).
+    let piiCandRows: Array<{ session_id: string }> = []
+    try {
+      piiCandRows = await fetchAllPaginated<{ session_id: string }>(() =>
+        supabaseAdmin
+          .from('pii_candidates')
+          .select('session_id')
+          .eq('confidence_tier', 'needs_human_decision')
+          .eq('status', 'pending')
+          .in('session_id', sessionIds)
+          .order('id', { ascending: true }),
+      )
+    } catch (e) {
+      console.error('[admin-reviews] pii_candidates paginated query error:', e)
+    }
+    piiNeedsReviewBySession = countCandidatesBySession(piiCandRows)
 
-    const { data: uttRows } = await supabaseAdmin
-      .from('utterances')
-      .select('session_id, quality_grade, pii_intervals, quality_score, snr_db, speech_ratio, speaker_id, duration_sec')
-      .in('session_id', sessionIds)
-      .limit(50000)
+    let uttRows: Array<Record<string, unknown>> = []
+    try {
+      uttRows = await fetchAllPaginated<Record<string, unknown>>(() =>
+        supabaseAdmin
+          .from('utterances')
+          .select(
+            'session_id, quality_grade, pii_intervals, quality_score, snr_db, speech_ratio, speaker_id, duration_sec',
+          )
+          .in('session_id', sessionIds)
+          .order('id', { ascending: true }),
+      )
+    } catch (e) {
+      console.error('[admin-reviews] utterances paginated query error:', e)
+    }
 
-    for (const utt of uttRows ?? []) {
+    for (const utt of uttRows) {
       const row = utt as Record<string, unknown>
       const sid = row.session_id as string
 
@@ -478,12 +515,22 @@ adminReviews.get('/reviews', async (c) => {
       }
     }
 
-    const { data: spRows, error: spError } = await supabaseAdmin
-      .from('session_speakers')
-      .select('session_id, speaker_label, speaker_role, speaker_gender, speaker_voice_age_range, speaker_speech_age_range, speaker_relation')
-      .in('session_id', sessionIds)
-    if (spError) console.error('[admin-reviews] session_speakers query error:', spError)
-    for (const sp of spRows ?? []) {
+    // db-max-rows(1000) 캡 우회 — 페이지 화자수가 1000 넘을 수 있어 전량 페이지네이션(PK id 정렬).
+    let spRows: Array<Record<string, unknown>> = []
+    try {
+      spRows = await fetchAllPaginated<Record<string, unknown>>(() =>
+        supabaseAdmin
+          .from('session_speakers')
+          .select(
+            'session_id, speaker_label, speaker_role, speaker_gender, speaker_voice_age_range, speaker_speech_age_range, speaker_relation',
+          )
+          .in('session_id', sessionIds)
+          .order('id', { ascending: true }),
+      )
+    } catch (spError) {
+      console.error('[admin-reviews] session_speakers query error:', spError)
+    }
+    for (const sp of spRows) {
       const spRow = sp as Record<string, unknown>
       const sid = spRow.session_id as string
       const arr = speakersBySession.get(sid) ?? []
@@ -517,10 +564,15 @@ adminReviews.get('/reviews', async (c) => {
           spRoleVal === 'self'
             ? (profile?.age_band ?? null)
             : (peerDemo?.speech_age_range ?? peerDemo?.voice_age_range ?? audioSpeechAge ?? null),
-        // other 관계 = peer 통일값 우선, 없으면 per-call 폴백. self = per-call(보통 null).
+        // ★관계 = peer(연락처) 단위 통일값(peers.relationship)만 사용. per-call
+        //   session_speakers.speaker_relation 은 통화마다 GPU가 따로 추정해 흔들리므로 표시에
+        //   쓰지 않는다(전제: 관계는 peer 단위 1값이어야 정상). 통일값이 없으면(peer 미링크 또는
+        //   relationship=UNKNOWN) null=미확정 표시 — per-call 노이즈로 폴백하지 않는다.
+        //   self 는 상대 관계 개념이 없어 항상 null.
         speaker_relation:
-          (spRoleVal === 'other' ? peerRelByPid.get(peerIdBySession.get(sid) ?? '') : undefined) ??
-          (spRow.speaker_relation as string | null),
+          spRoleVal === 'other'
+            ? (peerRelByPid.get(peerIdBySession.get(sid) ?? '') ?? null)
+            : null,
         speaker_accent_group:
           spRoleVal === 'self' ? (profile?.accent_group ?? null) : (peerDemo?.accent_group ?? null),
         speaker_region_group:

@@ -392,8 +392,10 @@ export async function loadSessionContext(sessionId: string): Promise<SessionCont
   let peerDeclaredDemographics: Record<string, unknown> | null = null
   // ★관계 정본 = peer 단위(사용자×상대 1개). sessions.peer_id → peers.relationship 을
   //   counterparty(other) 화자의 speaker_relation 에 주입한다(cross-call 누적 관계).
-  //   단일 통화에 관계 단서가 없어도 그 상대와의 누적 통화로 특정된 관계를 표시한다.
-  //   peer 미확정(UNKNOWN/부재)이면 기존 per-call speaker_relation 보존(폴백). null-safe.
+  //   ★통일 정책: peer 통일값만 사용. peer 미확정(UNKNOWN/부재)이면 null(미확정) — per-call
+  //   session_speakers.speaker_relation 은 통화마다 GPU가 따로 추정해 흔들리므로 산출물에
+  //   넣지 않는다(admin 표시 정책과 동일). null-safe.
+  let peerUnifiedRelation: string | null = null
   try {
     const peerId =
       typeof session.peer_id === 'string' && session.peer_id.length > 0 ? session.peer_id : null
@@ -405,15 +407,10 @@ export async function loadSessionContext(sessionId: string): Promise<SessionCont
         .maybeSingle()
       const peerRow = pr.error ? null : (pr.data as Record<string, unknown> | null)
       const rawRel = (peerRow as { relationship?: string | null } | null)?.relationship
-      const peerRel =
+      peerUnifiedRelation =
         typeof rawRel === 'string' && rawRel.trim().length > 0 && rawRel !== 'UNKNOWN'
           ? rawRel.trim()
           : null
-      if (peerRel !== null) {
-        sessionSpeakers = sessionSpeakers.map((ss) =>
-          ss.speaker_role === 'other' ? { ...ss, speaker_relation: peerRel } : ss,
-        )
-      }
       // peer 속성 잠금 레이어(087) → counterparty demographics override(+ gender provenance·acoustic flag).
       //   gender/age 미적재(스코어러 전 또는 업무=성별무가치 null)면 무변경 → librosa 폴백(graceful).
       sessionSpeakers = applyPeerDemographics(sessionSpeakers, peerRow as PeerAttributes | null)
@@ -421,8 +418,13 @@ export async function loadSessionContext(sessionId: string): Promise<SessionCont
       peerDeclaredDemographics = buildPeerDemographics(peerRow as PeerAttributes | null)
     }
   } catch {
-    // peer 관계 optional — 실패 시 per-call speaker_relation 그대로(무중단).
+    // peer 관계 optional — 실패 시 통일값 없음 → 아래에서 null(미확정) 처리(무중단).
   }
+  // ★'other' 화자 관계 = peer 통일값만(없으면 null=미확정). per-call 폴백 완전 제거 —
+  //   peer_id 부재 세션도 per-call 노이즈 대신 null. 산출물 관계 일관성 보장.
+  sessionSpeakers = sessionSpeakers.map((ss) =>
+    ss.speaker_role === 'other' ? { ...ss, speaker_relation: peerUnifiedRelation } : ss,
+  )
 
   // ★self(본인) demographics = users_profile 자기신고값. 2갈래:
   //   (a) 성별: self 화자 gender_estimate override(librosa F0 phone-band 오판 역전, admin #85 정합).
